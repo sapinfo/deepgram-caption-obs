@@ -18,18 +18,12 @@ add_library(${CMAKE_PROJECT_NAME} MODULE)
 # ─── External libraries: WebSocket + JSON ───
 include(FetchContent)
 
-# macOS: Homebrew OpenSSL path (skip if preset already set)
-if(APPLE AND NOT DEFINED CACHE{OPENSSL_ROOT_DIR})
-  execute_process(
-    COMMAND brew --prefix openssl
-    OUTPUT_VARIABLE OPENSSL_ROOT_DIR
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-  )
-  set(OPENSSL_ROOT_DIR "${OPENSSL_ROOT_DIR}" CACHE PATH "" FORCE)
-endif()
-
 # IXWebSocket — C++ WebSocket client (Deepgram connection)
-# Use OpenSSL (macOS SecureTransport is deprecated)
+# macOS/Windows: mbedTLS from obs-deps, so nothing has to be installed on the user's machine.
+#   macOS uses the @rpath dylibs shipped inside OBS.app, Windows links it statically.
+#   Homebrew OpenSSL must not be linked: the plugin stops loading when that formula is
+#   missing or upgraded.
+# Linux: distribution OpenSSL
 FetchContent_Declare(
   ixwebsocket
   GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
@@ -37,8 +31,15 @@ FetchContent_Declare(
   GIT_SHALLOW    TRUE
 )
 set(USE_TLS ON CACHE BOOL "" FORCE)
-set(USE_OPEN_SSL ON CACHE BOOL "" FORCE)
+if(WIN32 OR APPLE)
+  set(USE_MBED_TLS ON CACHE BOOL "" FORCE)
+  set(USE_OPEN_SSL OFF CACHE BOOL "" FORCE)
+else()
+  set(USE_OPEN_SSL ON CACHE BOOL "" FORCE)
+endif()
 set(USE_SECURE_TRANSPORT OFF CACHE BOOL "" FORCE)
+# Linked statically: keep its headers and library out of the plugin package
+set(IXWEBSOCKET_INSTALL OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(ixwebsocket)
 
 # nlohmann/json — JSON parsing (header-only)
@@ -52,6 +53,16 @@ FetchContent_MakeAvailable(json)
 
 find_package(libobs REQUIRED)
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::libobs ixwebsocket nlohmann_json::nlohmann_json)
+if(WIN32)
+  # Entropy source of the static mbedTLS (BCryptGenRandom)
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE bcrypt)
+elseif(APPLE)
+  # Keychain root certificates for mbedTLS
+  target_link_libraries(
+    ${CMAKE_PROJECT_NAME}
+    PRIVATE "$<LINK_LIBRARY:FRAMEWORK,Security.framework>" "$<LINK_LIBRARY:FRAMEWORK,CoreFoundation.framework>"
+  )
+endif()
 
 if(ENABLE_FRONTEND_API)
   find_package(obs-frontend-api REQUIRED)

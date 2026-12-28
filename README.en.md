@@ -71,7 +71,7 @@ Korean, English (US/UK), Japanese, Chinese (Simplified/Traditional), Spanish, Fr
 - **OBS SDK** 31.1.1
 - **IXWebSocket** v11.4.5 (WebSocket client)
 - **nlohmann/json** v3.11.3 (JSON parsing)
-- **OpenSSL 3.x** (TLS)
+- **mbedTLS** (TLS on macOS/Windows, provided by OBS) / **OpenSSL** (Linux)
 
 ## Support
 

@@ -1,5 +1,9 @@
 # Test Connection Auto-Close
 
+> **Outdated (2026-12-27):** calling `stop()` inside the callback aborts OBS, and the later detached-thread
+> version raced with source removal. The test now has its own `test_websocket` and calls the
+> non-blocking `close()`. See "Key Architecture Decisions" in `CLAUDE.md`.
+
 ## Problem
 `test_connection()` opened a WebSocket to verify API key validity but never closed it after success. This left an idle connection open, wasting Deepgram API resources and potentially causing issues if the user later started a real caption session.
 

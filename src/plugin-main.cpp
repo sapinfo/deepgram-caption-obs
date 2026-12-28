@@ -3,6 +3,12 @@
  * Real-time speech-to-text captions using Deepgram Nova-3 API
  *
  * Audio capture → Deepgram WebSocket → Real-time caption display
+ *
+ * Threads:
+ *  - UI / hotkey: start, stop, test, update, destroy. Serialized by control_mutex.
+ *  - WebSocket: message callbacks. Read only the session snapshot, never settings.
+ *  - Audio: audio_capture_callback. Unregistered before the websocket is destroyed.
+ *  - Tick: keepalive, finalize on audio gaps, clearing captions nobody else will clear.
  */
 
 #include <obs-module.h>
@@ -10,56 +16,43 @@
 #include <plugin-support.h>
 
 #include <ixwebsocket/IXWebSocket.h>
+#include <ixwebsocket/IXSocketTLSOptions.h>
 #include <nlohmann/json.hpp>
+
+#ifdef __APPLE__
+#include <Security/Security.h>
+#endif
 
 #include <string>
 #include <memory>
 #include <atomic>
 #include <mutex>
-#include <vector>
+#include <condition_variable>
 #include <thread>
 #include <chrono>
 #include <sstream>
-#include <cctype>
 
 using json = nlohmann::json;
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-// ─── Source data structure ───
-struct deepgram_caption_data {
-	obs_source_t *source;
-	obs_source_t *text_source;
+#ifndef DEEPGRAM_LISTEN_URL
+#define DEEPGRAM_LISTEN_URL "wss://api.deepgram.com/v1/listen"
+#endif
 
-	// Hotkey
-	obs_hotkey_id hotkey_id{OBS_INVALID_HOTKEY_ID};
+static constexpr int TICK_INTERVAL_MS = 250;
+// Deepgram asks for a KeepAlive every 3-5s while no audio is being sent
+static constexpr int64_t KEEPALIVE_INTERVAL_MS = 4000;
+// Deepgram cannot detect the end of speech without audio (muted or stopped source),
+// so ask for the pending transcript once audio has been missing for this long
+static constexpr int64_t AUDIO_GAP_FINALIZE_MS = 1000;
+// Unanswered pings are the only sign of a connection that dropped silently (Wi-Fi loss, sleep)
+static constexpr int PING_INTERVAL_SECS = 5;
 
-	// WebSocket
-	std::unique_ptr<ix::WebSocket> websocket;
-	std::atomic<bool> connected{false};
-	std::atomic<bool> captioning{false};
-	std::atomic<bool> stopping{false};
-
-	// KeepAlive thread
-	std::thread keepalive_thread;
-	std::atomic<bool> keepalive_running{false};
-
-	// Audio capture
-	obs_source_t *audio_source{nullptr};
-	std::string audio_source_name;
-
-	// Caption state
-	std::mutex text_mutex;
-	std::string final_buffer;
-	std::string partial_text;
-	int utterance_count{0};
-
-	// Settings
-	int font_size{48};
-	std::string font_face{"Apple SD Gothic Neo"};
-	std::string font_style{"Regular"};
-	int font_flags{0};
+// Settings copied at session start, so the WebSocket thread never reads
+// strings the UI thread may be rewriting
+struct session_config {
 	std::string api_key;
 	std::string language{"ko"};
 	std::string model{"nova-3"};
@@ -70,22 +63,22 @@ struct deepgram_caption_data {
 	int utterance_end_ms{1000};
 
 	// Nova-3 features
-	std::string keyterms;      // newline-separated list
+	std::string keyterms; // newline-separated list
 	bool diarize{false};
 	bool profanity_filter{false};
-	std::string redact_mode;   // "off", "numbers", "pci", "ssn", "all"
+	std::string redact_mode; // "off", "numbers", "pci", "ssn", "all"
 	bool numerals{false};
 	bool filler_words{false};
 	bool detect_entities{false};
 	bool mip_opt_out{false};
+};
 
-	// Audio resampling (OBS project SR -> 16kHz mono s16le)
-	audio_resampler_t *resampler{nullptr};
-
-	// Diarization state (speaker label tracking across interim updates)
-	int last_speaker{-1};
-
-	// Text style
+// Written by the UI thread, read by the WebSocket and tick threads: guarded by style_mutex
+struct text_style {
+	int font_size{48};
+	std::string font_face{"Apple SD Gothic Neo"};
+	std::string font_style{"Regular"};
+	int font_flags{0};
 	uint32_t color1{0xFFFFFFFF}; // ABGR (OBS internal format)
 	uint32_t color2{0xFFFFFFFF};
 	bool outline{false};
@@ -93,6 +86,62 @@ struct deepgram_caption_data {
 	int custom_width{0};
 	bool word_wrap{false};
 };
+
+// ─── Source data structure ───
+struct deepgram_caption_data {
+	obs_source_t *source{nullptr};
+	obs_source_t *text_source{nullptr};
+
+	// Hotkey
+	obs_hotkey_id hotkey_id{OBS_INVALID_HOTKEY_ID};
+
+	// Serializes start/stop/test/update/destroy (UI thread vs hotkey thread)
+	std::mutex control_mutex;
+
+	// Current settings (control_mutex) and the running session's copy of them
+	session_config settings;
+	std::string audio_source_name;
+	session_config session;
+
+	std::mutex style_mutex;
+	text_style style;
+
+	// WebSocket. The connection test has its own so it can never touch a live session.
+	std::unique_ptr<ix::WebSocket> websocket;
+	std::unique_ptr<ix::WebSocket> test_websocket;
+	std::atomic<bool> test_running{false};
+	std::atomic<bool> connected{false};
+	std::atomic<bool> captioning{false};
+	std::atomic<bool> stopping{false};
+
+	// Audio capture (OBS project SR -> 16kHz mono s16le)
+	obs_source_t *audio_source{nullptr};
+	audio_resampler_t *resampler{nullptr};
+	std::atomic<int64_t> last_send_ms{0};  // audio, KeepAlive or Finalize
+	std::atomic<int64_t> last_audio_ms{0}; // audio only
+
+	// Tick thread
+	std::thread tick_thread;
+	std::mutex tick_mutex;
+	std::condition_variable tick_cv;
+	bool tick_stop{false};
+
+	// Caption state (text_mutex)
+	std::mutex text_mutex;
+	std::string final_buffer;
+	int utterance_count{0};
+	int last_speaker{-1};        // speaker label tracking across interim updates
+	bool utterance_open{false};  // transcript received, end of speech not seen yet
+	bool caption_visible{false}; // a transcript (not a status message) is on screen
+	int64_t last_text_ms{0};
+};
+
+static int64_t steady_now_ms()
+{
+	return std::chrono::duration_cast<std::chrono::milliseconds>(
+		       std::chrono::steady_clock::now().time_since_epoch())
+		.count();
+}
 
 // ─── URL encode helper (RFC 3986 unreserved chars only) ───
 static std::string url_encode(const std::string &value)
@@ -121,17 +170,62 @@ static void trim_inplace(std::string &s)
 		s.pop_back();
 }
 
+#ifdef __APPLE__
+// IXWebSocket's mbedTLS backend can only read the system trust store on Windows,
+// so export the keychain root certificates once and hand them over as an in-memory CA.
+static const std::string &macos_root_ca_pem()
+{
+	static const std::string pem = [] {
+		std::string out;
+		CFArrayRef anchors = nullptr;
+		if (SecTrustCopyAnchorCertificates(&anchors) != errSecSuccess || !anchors)
+			return out;
+		CFDataRef data = nullptr;
+		if (SecItemExport(anchors, kSecFormatPEMSequence, 0, nullptr, &data) == errSecSuccess && data) {
+			out.assign(reinterpret_cast<const char *>(CFDataGetBytePtr(data)),
+				   (size_t)CFDataGetLength(data));
+			CFRelease(data);
+		}
+		CFRelease(anchors);
+		return out;
+	}();
+	return pem;
+}
+#endif
+
+static void configure_tls(ix::WebSocket *ws)
+{
+#ifdef __APPLE__
+	const std::string &pem = macos_root_ca_pem();
+	if (pem.empty()) {
+		obs_log(LOG_WARNING, "Could not load keychain root certificates, TLS will fail");
+		return;
+	}
+	ix::SocketTLSOptions tls;
+	tls.caFile = pem; // IXWebSocket treats PEM content as an in-memory CA
+	ws->setTLSOptions(tls);
+#else
+	(void)ws; // Windows: system certificate store, Linux: OpenSSL default paths
+#endif
+}
+
 // ─── Update text display ───
 static void update_text_display(deepgram_caption_data *data, const char *text)
 {
 	if (!data->text_source)
 		return;
 
+	text_style st;
+	{
+		std::lock_guard<std::mutex> lock(data->style_mutex);
+		st = data->style;
+	}
+
 	obs_data_t *font = obs_data_create();
-	obs_data_set_string(font, "face", data->font_face.c_str());
-	obs_data_set_int(font, "size", data->font_size);
-	obs_data_set_string(font, "style", data->font_style.c_str());
-	obs_data_set_int(font, "flags", data->font_flags);
+	obs_data_set_string(font, "face", st.font_face.c_str());
+	obs_data_set_int(font, "size", st.font_size);
+	obs_data_set_string(font, "style", st.font_style.c_str());
+	obs_data_set_int(font, "flags", st.font_flags);
 
 	obs_data_t *s = obs_data_create();
 	obs_data_set_string(s, "text", text);
@@ -139,28 +233,30 @@ static void update_text_display(deepgram_caption_data *data, const char *text)
 
 #ifdef _WIN32
 	// text_gdiplus properties
-	obs_data_set_int(s, "color", data->color1);
+	obs_data_set_int(s, "color", st.color1);
 	obs_data_set_int(s, "opacity", 100);
-	obs_data_set_bool(s, "outline", data->outline);
+	obs_data_set_bool(s, "outline", st.outline);
 	obs_data_set_int(s, "outline_size", 4);
 	obs_data_set_int(s, "outline_color", 0x000000);
 	obs_data_set_int(s, "outline_opacity", 100);
-	if (data->custom_width > 0) {
+	if (st.custom_width > 0) {
 		obs_data_set_bool(s, "extents", true);
-		obs_data_set_int(s, "extents_cx", data->custom_width);
-		obs_data_set_int(s, "extents_cy", 0);
-		obs_data_set_bool(s, "extents_wrap", data->word_wrap);
+		obs_data_set_int(s, "extents_cx", st.custom_width);
+		// GDI+ uses the extents as the exact source size, so 0 renders nothing:
+		// reserve a fixed three-line box
+		obs_data_set_int(s, "extents_cy", (int)(st.font_size * 1.4 * 3));
+		obs_data_set_bool(s, "extents_wrap", st.word_wrap);
 	} else {
 		obs_data_set_bool(s, "extents", false);
 	}
 #else
 	// text_ft2_source_v2 properties
-	obs_data_set_int(s, "color1", data->color1);
-	obs_data_set_int(s, "color2", data->color2);
-	obs_data_set_bool(s, "outline", data->outline);
-	obs_data_set_bool(s, "drop_shadow", data->drop_shadow);
-	obs_data_set_int(s, "custom_width", data->custom_width);
-	obs_data_set_bool(s, "word_wrap", data->word_wrap);
+	obs_data_set_int(s, "color1", st.color1);
+	obs_data_set_int(s, "color2", st.color2);
+	obs_data_set_bool(s, "outline", st.outline);
+	obs_data_set_bool(s, "drop_shadow", st.drop_shadow);
+	obs_data_set_int(s, "custom_width", st.custom_width);
+	obs_data_set_bool(s, "word_wrap", st.word_wrap);
 #endif
 
 	obs_source_update(data->text_source, s);
@@ -193,6 +289,47 @@ static void audio_capture_callback(void *param, obs_source_t *, const struct aud
 
 	data->websocket->sendBinary(std::string(reinterpret_cast<const char *>(output[0]),
 						out_frames * sizeof(int16_t)));
+	int64_t now = steady_now_ms();
+	data->last_send_ms = now;
+	data->last_audio_ms = now;
+}
+
+// The helpers below require text_mutex.
+
+static void show_caption(deepgram_caption_data *data, std::string text)
+{
+	trim_inplace(text);
+	update_text_display(data, text.c_str());
+	data->caption_visible = true;
+	data->last_text_ms = steady_now_ms();
+}
+
+// End of speech: log the finished line. It stays on screen until it is replaced or cleared.
+static void finish_utterance(deepgram_caption_data *data)
+{
+	trim_inplace(data->final_buffer);
+	if (!data->final_buffer.empty()) {
+		data->utterance_count++;
+		obs_log(LOG_INFO, "[Utterance %d] %s", data->utterance_count, data->final_buffer.c_str());
+	}
+	data->final_buffer.clear();
+	data->utterance_open = false;
+}
+
+static void clear_caption(deepgram_caption_data *data)
+{
+	finish_utterance(data);
+	data->last_speaker = -1;
+	data->caption_visible = false;
+	update_text_display(data, "");
+}
+
+static void reset_caption_state(deepgram_caption_data *data)
+{
+	data->final_buffer.clear();
+	data->last_speaker = -1;
+	data->utterance_open = false;
+	data->caption_visible = false;
 }
 
 // ─── Handle Deepgram response message ───
@@ -213,21 +350,7 @@ static void handle_deepgram_message(deepgram_caption_data *data, const std::stri
 		// UtteranceEnd: speaker finished speaking
 		if (msg_type == "UtteranceEnd") {
 			std::lock_guard<std::mutex> lock(data->text_mutex);
-			std::string line = data->final_buffer;
-			while (!line.empty() && line.front() == ' ')
-				line.erase(line.begin());
-			while (!line.empty() && line.back() == ' ')
-				line.pop_back();
-
-			if (!line.empty()) {
-				data->utterance_count++;
-				obs_log(LOG_INFO, "[Utterance %d] %s", data->utterance_count, line.c_str());
-			}
-
-			data->final_buffer.clear();
-			data->partial_text.clear();
-			data->last_speaker = -1;
-			update_text_display(data, "");
+			clear_caption(data);
 			return;
 		}
 
@@ -238,7 +361,14 @@ static void handle_deepgram_message(deepgram_caption_data *data, const std::stri
 
 		// Error response
 		if (msg_type == "Error" || resp.contains("err_code")) {
-			std::string err = resp.value("err_msg", resp.value("message", "Unknown error"));
+			// "description" is the documented field, the others are legacy
+			std::string err = "Unknown error";
+			for (const char *key : {"description", "err_msg", "message"}) {
+				if (resp.contains(key) && resp[key].is_string()) {
+					err = resp[key];
+					break;
+				}
+			}
 			obs_log(LOG_ERROR, "Deepgram error: %s", err.c_str());
 			update_text_display(data, ("Error: " + err).c_str());
 			return;
@@ -255,10 +385,13 @@ static void handle_deepgram_message(deepgram_caption_data *data, const std::stri
 
 		std::string transcript = alternatives[0].value("transcript", "");
 		bool is_final = resp.value("is_final", false);
-		bool speech_final = resp.value("speech_final", false);
+		// A result flushed by Finalize ends the utterance too
+		bool speech_final = resp.value("speech_final", false) || resp.value("from_finalize", false);
+
+		std::lock_guard<std::mutex> lock(data->text_mutex);
 
 		// Diarization: rebuild transcript with [S1]/[S2] labels when speaker changes
-		if (data->diarize) {
+		if (data->session.diarize) {
 			auto words = alternatives[0].value("words", json::array());
 			if (!words.empty()) {
 				std::string labeled;
@@ -287,48 +420,22 @@ static void handle_deepgram_message(deepgram_caption_data *data, const std::stri
 			}
 		}
 
-		std::lock_guard<std::mutex> lock(data->text_mutex);
+		if (!transcript.empty())
+			data->utterance_open = true;
 
-		if (is_final && !transcript.empty()) {
-			// Final result: append to buffer
-			if (!data->final_buffer.empty())
-				data->final_buffer += " ";
-			data->final_buffer += transcript;
-
-			if (speech_final) {
-				// Speaker finished: log and clear
-				std::string line = data->final_buffer;
-				while (!line.empty() && line.front() == ' ')
-					line.erase(line.begin());
-				while (!line.empty() && line.back() == ' ')
-					line.pop_back();
-
-				if (!line.empty()) {
-					data->utterance_count++;
-					obs_log(LOG_INFO, "[Utterance %d] %s", data->utterance_count,
-						line.c_str());
-				}
-
-				// Display final result briefly, then clear
-				update_text_display(data, data->final_buffer.c_str());
-				data->final_buffer.clear();
-				data->partial_text.clear();
-			} else {
-				// Final but not speech_final: show accumulated text
-				update_text_display(data, data->final_buffer.c_str());
+		if (is_final) {
+			if (!transcript.empty()) {
+				if (!data->final_buffer.empty())
+					data->final_buffer += " ";
+				data->final_buffer += transcript;
+				show_caption(data, data->final_buffer);
 			}
-		} else if (!is_final && !transcript.empty()) {
-			// Interim result: show current buffer + partial
-			std::string display = data->final_buffer;
-			if (!display.empty())
-				display += " ";
-			display += transcript;
-
-			while (!display.empty() && display.front() == ' ')
-				display.erase(display.begin());
-
-			data->partial_text = transcript;
-			update_text_display(data, display.c_str());
+			// The closing result can have an empty transcript when the words were
+			// already finalized, so this must not depend on the transcript
+			if (speech_final)
+				finish_utterance(data);
+		} else if (!transcript.empty() && data->session.interim_results) {
+			show_caption(data, data->final_buffer + " " + transcript);
 		}
 
 	} catch (const std::exception &e) {
@@ -336,21 +443,67 @@ static void handle_deepgram_message(deepgram_caption_data *data, const std::stri
 	}
 }
 
-// ─── KeepAlive thread ───
-static void keepalive_thread_func(deepgram_caption_data *data)
+// ─── Tick thread ───
+static void tick_loop(deepgram_caption_data *data)
 {
-	while (data->keepalive_running) {
-		// Sleep 5 seconds in 100ms increments for responsive shutdown
-		for (int i = 0; i < 50 && data->keepalive_running; i++) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	int64_t finalized_gap = -1; // last_audio_ms of the gap already finalized (one per gap)
+
+	std::unique_lock<std::mutex> tick_lock(data->tick_mutex);
+	while (!data->tick_stop) {
+		data->tick_cv.wait_for(tick_lock, std::chrono::milliseconds(TICK_INTERVAL_MS));
+		if (data->tick_stop)
+			break;
+
+		int64_t now = steady_now_ms();
+		int64_t last_audio = data->last_audio_ms;
+		int64_t audio_gap = now - last_audio;
+		bool finalize = false;
+		{
+			std::lock_guard<std::mutex> lock(data->text_mutex);
+			finalize = data->utterance_open && audio_gap >= AUDIO_GAP_FINALIZE_MS &&
+				   finalized_gap != last_audio;
+
+			// UtteranceEnd is derived from audio, so it never comes during a gap
+			int64_t hold = data->session.utterance_end_ms;
+			if (data->caption_visible && audio_gap >= AUDIO_GAP_FINALIZE_MS + hold &&
+			    now - data->last_text_ms >= hold)
+				clear_caption(data);
 		}
-		if (data->keepalive_running && data->connected && data->websocket) {
-			data->websocket->send(R"({"type":"KeepAlive"})");
+
+		if (!data->connected)
+			continue;
+		if (finalize) {
+			data->websocket->sendText(R"({"type":"Finalize"})");
+			data->last_send_ms = now;
+			finalized_gap = last_audio;
+		} else if (now - data->last_send_ms >= KEEPALIVE_INTERVAL_MS) {
+			data->websocket->sendText(R"({"type":"KeepAlive"})");
+			data->last_send_ms = now;
 		}
 	}
 }
 
-// ─── Stop captioning ───
+static void stop_tick_thread(deepgram_caption_data *data)
+{
+	if (!data->tick_thread.joinable())
+		return;
+	{
+		std::lock_guard<std::mutex> lock(data->tick_mutex);
+		data->tick_stop = true;
+	}
+	data->tick_cv.notify_all();
+	data->tick_thread.join();
+}
+
+// ─── Discard the connection test (control_mutex held) ───
+static void stop_test_connection(deepgram_caption_data *data)
+{
+	// The destructor joins the run thread, so no callback outlives this call
+	data->test_websocket.reset();
+	data->test_running = false;
+}
+
+// ─── Stop captioning (control_mutex held) ───
 static void stop_captioning(deepgram_caption_data *data)
 {
 	if (!data->captioning)
@@ -360,21 +513,17 @@ static void stop_captioning(deepgram_caption_data *data)
 	data->captioning = false;
 	data->connected = false;
 
-	// Stop keepalive thread
-	data->keepalive_running = false;
-	if (data->keepalive_thread.joinable())
-		data->keepalive_thread.join();
-
+	// Everything that uses the websocket has to be gone before it is destroyed
 	if (data->audio_source) {
 		obs_source_remove_audio_capture_callback(data->audio_source, audio_capture_callback,
 							 data);
 		obs_source_release(data->audio_source);
 		data->audio_source = nullptr;
 	}
+	stop_tick_thread(data);
 
 	if (data->websocket) {
-		// Send CloseStream before stopping
-		data->websocket->send(R"({"type":"CloseStream"})");
+		data->websocket->sendText(R"({"type":"CloseStream"})");
 		data->websocket->stop();
 		data->websocket.reset();
 	}
@@ -384,58 +533,57 @@ static void stop_captioning(deepgram_caption_data *data)
 		data->resampler = nullptr;
 	}
 
-	data->last_speaker = -1;
 	data->stopping = false;
 	update_text_display(data, "Deepgram Captions Ready!");
 	obs_log(LOG_INFO, "Captioning stopped");
 }
 
 // ─── Build Deepgram WebSocket URL with query parameters ───
-static std::string build_deepgram_url(deepgram_caption_data *data)
+static std::string build_deepgram_url(const session_config &cfg)
 {
-	std::string url = "wss://api.deepgram.com/v1/listen";
-	url += "?model=" + data->model;
-	url += "&language=" + data->language;
+	std::string url = DEEPGRAM_LISTEN_URL;
+	url += "?model=" + url_encode(cfg.model);
+	url += "&language=" + url_encode(cfg.language);
 	url += "&encoding=linear16";
 	url += "&sample_rate=16000";
 	url += "&channels=1";
-	url += "&endpointing=" + std::to_string(data->endpointing_ms);
+	url += "&endpointing=" + std::to_string(cfg.endpointing_ms);
 
-	if (data->punctuate)
+	if (cfg.punctuate)
 		url += "&punctuate=true";
-	if (data->smart_format)
+	if (cfg.smart_format)
 		url += "&smart_format=true";
-	if (data->interim_results)
-		url += "&interim_results=true";
 
-	// Enable utterance end detection for clearing captions
-	url += "&utterance_end_ms=" + std::to_string(data->utterance_end_ms);
+	// Utterance end detection clears the captions and only works with interim results,
+	// so always request them. The "Show Interim Results" setting is applied on display.
+	url += "&interim_results=true";
+	url += "&utterance_end_ms=" + std::to_string(cfg.utterance_end_ms);
 	url += "&vad_events=true";
 
 	// Nova-3 / accuracy & formatting features
-	if (data->diarize)
+	if (cfg.diarize)
 		url += "&diarize=true";
-	if (data->profanity_filter)
+	if (cfg.profanity_filter)
 		url += "&profanity_filter=true";
-	if (!data->redact_mode.empty() && data->redact_mode != "off") {
-		if (data->redact_mode == "all") {
+	if (!cfg.redact_mode.empty() && cfg.redact_mode != "off") {
+		if (cfg.redact_mode == "all") {
 			url += "&redact=numbers&redact=pci&redact=ssn";
 		} else {
-			url += "&redact=" + data->redact_mode;
+			url += "&redact=" + cfg.redact_mode;
 		}
 	}
-	if (data->numerals)
+	if (cfg.numerals)
 		url += "&numerals=true";
-	if (data->filler_words)
+	if (cfg.filler_words)
 		url += "&filler_words=true";
-	if (data->detect_entities)
+	if (cfg.detect_entities)
 		url += "&detect_entities=true";
-	if (data->mip_opt_out)
+	if (cfg.mip_opt_out)
 		url += "&mip_opt_out=true";
 
-	// Keyterm prompting (Nova-3): newline-separated list, each line -> &keyterm=...
-	if (!data->keyterms.empty()) {
-		std::istringstream iss(data->keyterms);
+	// Keyterm prompting (Nova-3 only): newline-separated list, each line -> &keyterm=...
+	if (cfg.model.rfind("nova-3", 0) == 0) {
+		std::istringstream iss(cfg.keyterms);
 		std::string line;
 		while (std::getline(iss, line)) {
 			trim_inplace(line);
@@ -450,13 +598,39 @@ static std::string build_deepgram_url(deepgram_caption_data *data)
 	return url;
 }
 
-// ─── Start captioning ───
+// ─── Connection errors ───
+// Bad key, no credit or a rejected parameter: retrying gives the same answer
+static bool is_fatal_http_status(int status)
+{
+	return status >= 400 && status < 500 && status != 408 && status != 429;
+}
+
+// The caption is on air, so never show the raw reason: it contains the whole request URL
+static std::string connection_error_text(int status)
+{
+	switch (status) {
+	case 400:
+		return "Error: Deepgram rejected the settings, check Model and Language (HTTP 400)";
+	case 401:
+	case 403:
+		return "Error: Check the Deepgram API Key (HTTP " + std::to_string(status) + ")";
+	case 402:
+		return "Error: Deepgram account is out of credit (HTTP 402)";
+	default:
+		if (status > 0 && status != 101)
+			return "Error: Cannot connect to Deepgram (HTTP " + std::to_string(status) + ")";
+		return "Error: Cannot connect to Deepgram, check the network";
+	}
+}
+
+// ─── Start captioning (control_mutex held) ───
 static void start_captioning(deepgram_caption_data *data)
 {
 	if (data->captioning)
 		stop_captioning(data);
+	stop_test_connection(data);
 
-	if (data->api_key.empty()) {
+	if (data->settings.api_key.empty()) {
 		update_text_display(data, "[Enter API Key first!]");
 		return;
 	}
@@ -471,11 +645,10 @@ static void start_captioning(deepgram_caption_data *data)
 
 	{
 		std::lock_guard<std::mutex> lock(data->text_mutex);
-		data->final_buffer.clear();
-		data->partial_text.clear();
+		reset_caption_state(data);
 		data->utterance_count = 0;
-		data->last_speaker = -1;
 	}
+	data->session = data->settings;
 
 	// 0. Create resampler matching OBS project audio -> 16kHz mono s16le
 	struct obs_audio_info oai = {};
@@ -494,10 +667,6 @@ static void start_captioning(deepgram_caption_data *data)
 	dst_info.format = AUDIO_FORMAT_16BIT;
 	dst_info.speakers = SPEAKERS_MONO;
 
-	if (data->resampler) {
-		audio_resampler_destroy(data->resampler);
-		data->resampler = nullptr;
-	}
 	data->resampler = audio_resampler_create(&dst_info, &src_info);
 	if (!data->resampler) {
 		obs_log(LOG_ERROR, "Failed to create audio resampler (%u Hz -> 16 kHz)",
@@ -511,24 +680,35 @@ static void start_captioning(deepgram_caption_data *data)
 
 	// 1. Setup WebSocket
 	data->websocket = std::make_unique<ix::WebSocket>();
-	data->websocket->setUrl(build_deepgram_url(data));
+	ix::WebSocket *ws = data->websocket.get();
+	ws->setUrl(build_deepgram_url(data->session));
+	configure_tls(ws);
+	ws->setPingInterval(PING_INTERVAL_SECS);
 
 	// Set authorization header
 	ix::WebSocketHttpHeaders headers;
-	headers["Authorization"] = "Token " + data->api_key;
-	data->websocket->setExtraHeaders(headers);
+	headers["Authorization"] = "Token " + data->session.api_key;
+	ws->setExtraHeaders(headers);
 
 	// Auto-reconnect: retry after 3s on disconnect
-	data->websocket->enableAutomaticReconnection();
-	data->websocket->setMinWaitBetweenReconnectionRetries(3000);
-	data->websocket->setMaxWaitBetweenReconnectionRetries(30000);
+	ws->enableAutomaticReconnection();
+	ws->setMinWaitBetweenReconnectionRetries(3000);
+	ws->setMaxWaitBetweenReconnectionRetries(30000);
 
-	data->websocket->setOnMessageCallback([data](const ix::WebSocketMessagePtr &msg) {
+	ws->setOnMessageCallback([data, ws](const ix::WebSocketMessagePtr &msg) {
 		switch (msg->type) {
 		case ix::WebSocketMessageType::Open: {
 			obs_log(LOG_INFO, "Deepgram WebSocket connected");
+			{
+				// After a reconnect, words of the lost session must not leak in
+				std::lock_guard<std::mutex> lock(data->text_mutex);
+				reset_caption_state(data);
+				update_text_display(data, "Listening...");
+			}
+			int64_t now = steady_now_ms();
+			data->last_send_ms = now;
+			data->last_audio_ms = now;
 			data->connected = true;
-			update_text_display(data, "Listening...");
 			break;
 		}
 
@@ -536,12 +716,17 @@ static void start_captioning(deepgram_caption_data *data)
 			handle_deepgram_message(data, msg->str);
 			break;
 
-		case ix::WebSocketMessageType::Error:
-			obs_log(LOG_ERROR, "WS error: %s (status=%d)", msg->errorInfo.reason.c_str(),
-				msg->errorInfo.http_status);
+		case ix::WebSocketMessageType::Error: {
+			int status = msg->errorInfo.http_status;
+			obs_log(LOG_ERROR, "WS error: %s (status=%d)", msg->errorInfo.reason.c_str(), status);
 			data->connected = false;
-			update_text_display(data, ("Error: " + msg->errorInfo.reason).c_str());
+			if (is_fatal_http_status(status))
+				ws->disableAutomaticReconnection();
+			std::lock_guard<std::mutex> lock(data->text_mutex);
+			reset_caption_state(data);
+			update_text_display(data, connection_error_text(status).c_str());
 			break;
+		}
 
 		case ix::WebSocketMessageType::Close:
 			obs_log(LOG_INFO, "WS closed (code=%d, reason=%s)", msg->closeInfo.code,
@@ -551,6 +736,8 @@ static void start_captioning(deepgram_caption_data *data)
 				std::string reason = msg->closeInfo.reason.empty()
 							    ? "Connection closed"
 							    : msg->closeInfo.reason;
+				std::lock_guard<std::mutex> lock(data->text_mutex);
+				reset_caption_state(data);
 				update_text_display(data, reason.c_str());
 			}
 			break;
@@ -564,91 +751,124 @@ static void start_captioning(deepgram_caption_data *data)
 	data->audio_source = audio_src;
 	obs_source_add_audio_capture_callback(audio_src, audio_capture_callback, data);
 
-	// 3. Enable captioning and start WebSocket
+	// 3. Enable captioning, then start the threads that depend on it
 	data->captioning = true;
-	data->websocket->start();
-
-	// 4. Start KeepAlive thread (sends every 5 seconds)
-	data->keepalive_running = true;
-	data->keepalive_thread = std::thread(keepalive_thread_func, data);
+	data->tick_stop = false;
+	data->tick_thread = std::thread(tick_loop, data);
+	ws->start();
 
 	obs_log(LOG_INFO, "Caption started, waiting for connection...");
 }
 
-// ─── Test connection (no audio) ───
+// ─── Test connection (no audio, control_mutex held) ───
 static void test_connection(deepgram_caption_data *data)
 {
-	if (data->websocket) {
-		data->websocket->stop();
-		data->websocket.reset();
-		data->connected = false;
-	}
+	stop_test_connection(data);
 
-	if (data->api_key.empty()) {
+	if (data->settings.api_key.empty()) {
 		update_text_display(data, "[Enter API Key first!]");
 		return;
 	}
 
 	update_text_display(data, "Testing connection...");
 
-	data->websocket = std::make_unique<ix::WebSocket>();
-	data->websocket->setUrl(build_deepgram_url(data));
+	data->test_running = true;
+	data->test_websocket = std::make_unique<ix::WebSocket>();
+	ix::WebSocket *ws = data->test_websocket.get();
+	ws->setUrl(build_deepgram_url(data->settings));
+	configure_tls(ws);
 
 	ix::WebSocketHttpHeaders headers;
-	headers["Authorization"] = "Token " + data->api_key;
-	data->websocket->setExtraHeaders(headers);
-	data->websocket->disableAutomaticReconnection();
+	headers["Authorization"] = "Token " + data->settings.api_key;
+	ws->setExtraHeaders(headers);
+	ws->disableAutomaticReconnection();
 
-	data->websocket->setOnMessageCallback([data](const ix::WebSocketMessagePtr &msg) {
+	ws->setOnMessageCallback([data, ws](const ix::WebSocketMessagePtr &msg) {
 		switch (msg->type) {
-		case ix::WebSocketMessageType::Open: {
-			data->connected = true;
+		case ix::WebSocketMessageType::Open:
+			// Deepgram checks the key and the parameters during the handshake,
+			// so an open connection means both are valid
 			update_text_display(data, "Connected OK!");
 			obs_log(LOG_INFO, "Test connection: OK");
 
-			// Close immediately after successful test.
-			// stop() joins the WebSocket run thread. This callback
-			// runs on that thread, so calling stop() here triggers
-			// self-join -> system_error -> terminate -> SIGABRT.
-			// Delegate to a detached thread so the callback can
-			// return first and the run thread exits naturally.
-			std::string close_msg = "{\"type\":\"CloseStream\"}";
-			data->websocket->sendText(close_msg);
-			ix::WebSocket *ws = data->websocket.get();
-			std::thread([ws]() { ws->stop(); }).detach();
+			// close() does not block. stop() would join this very thread and abort.
+			ws->sendText(R"({"type":"CloseStream"})");
+			ws->close();
 			break;
-		}
-		case ix::WebSocketMessageType::Message: {
-			try {
-				json resp = json::parse(msg->str);
-				if (resp.contains("err_code"))
-					update_text_display(
-						data,
-						("Error: " + resp.value("err_msg", "Unknown")).c_str());
-				else if (resp.value("type", "") == "Metadata")
-					update_text_display(data, "Connected! Ready.");
-			} catch (...) {
-			}
-			break;
-		}
 		case ix::WebSocketMessageType::Error:
-			update_text_display(data, ("Error: " + msg->errorInfo.reason).c_str());
+			obs_log(LOG_ERROR, "Test connection: %s (status=%d)", msg->errorInfo.reason.c_str(),
+				msg->errorInfo.http_status);
+			update_text_display(data, connection_error_text(msg->errorInfo.http_status).c_str());
+			data->test_running = false;
 			break;
 		case ix::WebSocketMessageType::Close:
-			if (!data->stopping)
-				update_text_display(data, "Test: Disconnected");
-			data->connected = false;
+			data->test_running = false;
 			break;
 		default:
 			break;
 		}
 	});
 
-	data->websocket->start();
+	ws->start();
 }
 
-// Forward declaration: centralized settings loader (definition below update()).
-static void load_settings_into_data(deepgram_caption_data *data, obs_data_t *settings);
+// Centralized settings -> data loader. Used by create(), update(), button callbacks, and hotkey.
+// Caller holds control_mutex (or is create()).
+static void load_settings_into_data(deepgram_caption_data *data, obs_data_t *settings)
+{
+	session_config &cfg = data->settings;
+	cfg.api_key = obs_data_get_string(settings, "api_key");
+	cfg.language = obs_data_get_string(settings, "language");
+	cfg.model = obs_data_get_string(settings, "model");
+	data->audio_source_name = obs_data_get_string(settings, "audio_source");
+	cfg.smart_format = obs_data_get_bool(settings, "smart_format");
+	cfg.punctuate = obs_data_get_bool(settings, "punctuate");
+	cfg.interim_results = obs_data_get_bool(settings, "interim_results");
+	cfg.endpointing_ms = (int)obs_data_get_int(settings, "endpointing_ms");
+	cfg.utterance_end_ms = (int)obs_data_get_int(settings, "utterance_end_ms");
+
+	cfg.keyterms = obs_data_get_string(settings, "keyterms");
+	cfg.diarize = obs_data_get_bool(settings, "diarize");
+	cfg.redact_mode = obs_data_get_string(settings, "redact_mode");
+	cfg.profanity_filter = obs_data_get_bool(settings, "profanity_filter");
+	cfg.numerals = obs_data_get_bool(settings, "numerals");
+	cfg.filler_words = obs_data_get_bool(settings, "filler_words");
+	cfg.detect_entities = obs_data_get_bool(settings, "detect_entities");
+	cfg.mip_opt_out = obs_data_get_bool(settings, "mip_opt_out");
+
+	std::lock_guard<std::mutex> lock(data->style_mutex);
+	text_style &st = data->style;
+	obs_data_t *font_obj = obs_data_get_obj(settings, "font");
+	if (font_obj) {
+		st.font_face = obs_data_get_string(font_obj, "face");
+		st.font_style = obs_data_get_string(font_obj, "style");
+		st.font_size = (int)obs_data_get_int(font_obj, "size");
+		st.font_flags = (int)obs_data_get_int(font_obj, "flags");
+		obs_data_release(font_obj);
+	}
+	st.color1 = (uint32_t)obs_data_get_int(settings, "color1");
+	st.color2 = (uint32_t)obs_data_get_int(settings, "color2");
+	st.outline = obs_data_get_bool(settings, "outline");
+	st.drop_shadow = obs_data_get_bool(settings, "drop_shadow");
+	st.custom_width = (int)obs_data_get_int(settings, "custom_width");
+	st.word_wrap = obs_data_get_bool(settings, "word_wrap");
+}
+
+static void reload_settings(deepgram_caption_data *data)
+{
+	obs_data_t *settings = obs_source_get_settings(data->source);
+	load_settings_into_data(data, settings);
+	obs_data_release(settings);
+}
+
+static void toggle_captioning(deepgram_caption_data *data)
+{
+	reload_settings(data);
+	if (data->captioning)
+		stop_captioning(data);
+	else
+		start_captioning(data);
+}
 
 // ─── Hotkey: Toggle Start/Stop Caption ───
 static void hotkey_toggle_caption(void *private_data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
@@ -656,15 +876,8 @@ static void hotkey_toggle_caption(void *private_data, obs_hotkey_id, obs_hotkey_
 	if (!pressed)
 		return;
 	auto *data = static_cast<deepgram_caption_data *>(private_data);
-
-	obs_data_t *settings = obs_source_get_settings(data->source);
-	load_settings_into_data(data, settings);
-	obs_data_release(settings);
-
-	if (data->captioning)
-		stop_captioning(data);
-	else
-		start_captioning(data);
+	std::lock_guard<std::mutex> lock(data->control_mutex);
+	toggle_captioning(data);
 }
 
 // ─── Callback functions ───
@@ -679,15 +892,7 @@ static void *deepgram_caption_create(obs_data_t *settings, obs_source_t *source)
 	auto *data = new deepgram_caption_data();
 	data->source = source;
 
-	// Read font settings
-	obs_data_t *font_obj = obs_data_get_obj(settings, "font");
-	if (font_obj) {
-		data->font_face = obs_data_get_string(font_obj, "face");
-		data->font_style = obs_data_get_string(font_obj, "style");
-		data->font_size = (int)obs_data_get_int(font_obj, "size");
-		data->font_flags = (int)obs_data_get_int(font_obj, "flags");
-		obs_data_release(font_obj);
-	}
+	load_settings_into_data(data, settings);
 
 	obs_data_t *ts = obs_data_create();
 	obs_data_set_string(ts, "text", "Deepgram Captions Ready!");
@@ -709,61 +914,29 @@ static void *deepgram_caption_create(obs_data_t *settings, obs_source_t *source)
 static void deepgram_caption_destroy(void *private_data)
 {
 	auto *data = static_cast<deepgram_caption_data *>(private_data);
-	stop_captioning(data);
+	// Unregister first so the hotkey cannot fire into a source being destroyed
 	if (data->hotkey_id != OBS_INVALID_HOTKEY_ID)
 		obs_hotkey_unregister(data->hotkey_id);
+	{
+		std::lock_guard<std::mutex> lock(data->control_mutex);
+		stop_captioning(data);
+		stop_test_connection(data);
+	}
 	if (data->text_source)
 		obs_source_release(data->text_source);
 	delete data;
-}
-
-// Centralized settings -> data loader. Used by update(), button callbacks, and hotkey.
-static void load_settings_into_data(deepgram_caption_data *data, obs_data_t *settings)
-{
-	obs_data_t *font_obj = obs_data_get_obj(settings, "font");
-	if (font_obj) {
-		data->font_face = obs_data_get_string(font_obj, "face");
-		data->font_style = obs_data_get_string(font_obj, "style");
-		data->font_size = (int)obs_data_get_int(font_obj, "size");
-		data->font_flags = (int)obs_data_get_int(font_obj, "flags");
-		obs_data_release(font_obj);
-	}
-
-	data->api_key = obs_data_get_string(settings, "api_key");
-	data->language = obs_data_get_string(settings, "language");
-	data->model = obs_data_get_string(settings, "model");
-	data->audio_source_name = obs_data_get_string(settings, "audio_source");
-	data->smart_format = obs_data_get_bool(settings, "smart_format");
-	data->punctuate = obs_data_get_bool(settings, "punctuate");
-	data->interim_results = obs_data_get_bool(settings, "interim_results");
-	data->endpointing_ms = (int)obs_data_get_int(settings, "endpointing_ms");
-	data->utterance_end_ms = (int)obs_data_get_int(settings, "utterance_end_ms");
-
-	data->keyterms = obs_data_get_string(settings, "keyterms");
-	data->diarize = obs_data_get_bool(settings, "diarize");
-	data->redact_mode = obs_data_get_string(settings, "redact_mode");
-	data->profanity_filter = obs_data_get_bool(settings, "profanity_filter");
-	data->numerals = obs_data_get_bool(settings, "numerals");
-	data->filler_words = obs_data_get_bool(settings, "filler_words");
-	data->detect_entities = obs_data_get_bool(settings, "detect_entities");
-	data->mip_opt_out = obs_data_get_bool(settings, "mip_opt_out");
-
-	data->color1 = (uint32_t)obs_data_get_int(settings, "color1");
-	data->color2 = (uint32_t)obs_data_get_int(settings, "color2");
-	data->outline = obs_data_get_bool(settings, "outline");
-	data->drop_shadow = obs_data_get_bool(settings, "drop_shadow");
-	data->custom_width = (int)obs_data_get_int(settings, "custom_width");
-	data->word_wrap = obs_data_get_bool(settings, "word_wrap");
 }
 
 static void deepgram_caption_update(void *private_data, obs_data_t *settings)
 {
 	auto *data = static_cast<deepgram_caption_data *>(private_data);
 
+	std::lock_guard<std::mutex> lock(data->control_mutex);
+
 	load_settings_into_data(data, settings);
 
-	if (!data->captioning && !data->connected) {
-		if (!data->api_key.empty())
+	if (!data->captioning && !data->test_running) {
+		if (!data->settings.api_key.empty())
 			update_text_display(data, "Deepgram Captions Ready!");
 		else
 			update_text_display(data, "[Set API Key in Properties]");
@@ -774,38 +947,26 @@ static void deepgram_caption_update(void *private_data, obs_data_t *settings)
 static bool on_test_clicked(obs_properties_t *, obs_property_t *, void *private_data)
 {
 	auto *data = static_cast<deepgram_caption_data *>(private_data);
-	obs_data_t *settings = obs_source_get_settings(data->source);
-	load_settings_into_data(data, settings);
-	obs_data_release(settings);
+	std::lock_guard<std::mutex> lock(data->control_mutex);
 
-	if (data->connected) {
-		data->stopping = true;
-		data->websocket->stop();
-		data->websocket.reset();
-		data->connected = false;
-		data->stopping = false;
-		update_text_display(data, "Deepgram Captions Ready!");
-	} else {
-		test_connection(data);
+	if (data->captioning) {
+		obs_log(LOG_INFO, "Test connection ignored: captioning is running");
+		return false;
 	}
+
+	reload_settings(data);
+	test_connection(data);
 	return false;
 }
 
 static bool on_start_stop_clicked(obs_properties_t *, obs_property_t *property, void *private_data)
 {
 	auto *data = static_cast<deepgram_caption_data *>(private_data);
+	std::lock_guard<std::mutex> lock(data->control_mutex);
 
-	obs_data_t *settings = obs_source_get_settings(data->source);
-	load_settings_into_data(data, settings);
-	obs_data_release(settings);
-
-	if (data->captioning) {
-		stop_captioning(data);
-		obs_property_set_description(property, "Start Caption");
-	} else {
-		start_captioning(data);
-		obs_property_set_description(property, "Stop Caption");
-	}
+	toggle_captioning(data);
+	// Starting can fail (no key, no audio source), so follow the actual state
+	obs_property_set_description(property, data->captioning ? "Stop Caption" : "Start Caption");
 	return true;
 }
 
@@ -851,7 +1012,7 @@ static obs_properties_t *deepgram_caption_get_properties(void *private_data)
 		model_list,
 		"Deepgram transcription model.\n"
 		"• Nova-3 (Latest): Best overall accuracy, recommended for most use cases.\n"
-		"• Nova-3 Medical: Tuned for medical terminology.\n"
+		"• Nova-3 Medical: Tuned for medical terminology. Korean and Chinese are not supported.\n"
 		"• Nova-2: Previous generation, use only for compatibility.");
 
 	// Language selection
@@ -938,7 +1099,7 @@ static obs_properties_t *deepgram_caption_get_properties(void *private_data)
 		"Limits:\n"
 		"• Up to 100 keyterms\n"
 		"• 500 tokens total across all keyterms\n"
-		"• Nova-3 only (ignored by Nova-2)\n"
+		"• Nova-3 only (not sent when a Nova-2 model is selected)\n"
 		"\n"
 		"Use for: speaker names, brand names, technical terms, city/place names.");
 
@@ -976,7 +1137,7 @@ static obs_properties_t *deepgram_caption_get_properties(void *private_data)
 	obs_property_set_long_description(
 		p_filler,
 		"Include disfluencies like \"um\", \"uh\" in the transcript. "
-		"Turn OFF (default) for cleaner captions.");
+		"English only. Turn OFF (default) for cleaner captions.");
 
 	obs_property_t *p_ent =
 		obs_properties_add_bool(props, "detect_entities", "Detect Entities");

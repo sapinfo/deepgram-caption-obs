@@ -71,7 +71,7 @@ cp -R build_macos/RelWithDebInfo/deepgram-caption-obs.plugin \
 - **OBS SDK** 31.1.1
 - **IXWebSocket** v11.4.5 (WebSocket 클라이언트)
 - **nlohmann/json** v3.11.3 (JSON 파싱)
-- **OpenSSL 3.x** (TLS)
+- **mbedTLS** (TLS, macOS/Windows: OBS 제공) / **OpenSSL** (Linux)
 
 ## 후원
 

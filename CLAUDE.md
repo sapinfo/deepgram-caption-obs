@@ -8,7 +8,7 @@ Single-file C++ plugin (`src/plugin-main.cpp`) with WebSocket streaming.
 - **Language**: C++17
 - **Build**: CMake 3.28+ / Xcode (macOS) / VS 2022 (Windows) / Ninja (Linux)
 - **OBS SDK**: 31.1.1 (via buildspec.json auto-download)
-- **Dependencies**: IXWebSocket v11.4.5 (WebSocket), nlohmann/json v3.11.3, OpenSSL 3.x
+- **Dependencies**: IXWebSocket v11.4.5 (WebSocket), nlohmann/json v3.11.3, TLS: mbedTLS from obs-deps (macOS `@rpath` dylibs shipped inside OBS.app / Windows static) or distro OpenSSL (Linux)
 - **Platforms**: macOS (arm64 + x86_64), Windows (x64), Ubuntu (x86_64)
 
 ## Build Commands
@@ -24,14 +24,18 @@ cp -R build_macos/RelWithDebInfo/deepgram-caption-obs.plugin \
 # Clean rebuild (after adding/removing source files)
 rm -rf build_macos && cmake --preset macos
 
-# Release (tag triggers CI build for all platforms)
-git tag x.x.x && git push origin x.x.x
+# Release (manual, GitHub Actions is disabled for this repository)
+# 1. bump version in buildspec.json, commit, push
+# 2. per arch (arm64, x86_64), in a build directory of its own:
+cmake --preset macos -B <build> -DCMAKE_OSX_ARCHITECTURES=<arch>
+cmake --build <build> --config Release
+cmake --install <build> --config Release --prefix <stage>   # writes <stage>/deepgram-caption-obs.pkg
+# 3. rename to deepgram-caption-obs-x.x.x-macos-<arch>.pkg
+# 4. git tag x.x.x && git push origin x.x.x && gh release create x.x.x <pkg files>
 ```
 
 ## CI/CD
-- **Trigger**: Tag push only (`on.push.tags`). Main branch push does NOT trigger Actions.
-- **Builds**: macOS arm64 + x86_64 (cross-compile), Windows x64, Ubuntu x86_64
-- **Release**: Automatic draft release on valid semver tag (e.g., `0.1.0`)
+- **GitHub Actions is turned off** in the repository settings (owner's decision, 2026-12-27). Don't re-enable without asking. The workflow files are kept but do not run, so releases are built locally.
 - **Codesigning**: Not configured. Builds are unsigned.
 
 ## Key Architecture Decisions
@@ -40,11 +44,15 @@ git tag x.x.x && git push origin x.x.x
 - Audio: OBS float32 48kHz -> int16 16kHz downsampled -> WebSocket binary to Deepgram
 - Deepgram auth via HTTP Authorization header (not JSON body like Soniox)
 - Deepgram config via URL query parameters (not initial JSON message)
-- Test Connection: sends `CloseStream` + `stop()` immediately after successful Open to avoid leaving idle connections
-- KeepAlive thread sends `{"type":"KeepAlive"}` every 5 seconds to prevent timeout
+- Threading: `control_mutex` serializes start/stop/test/update/destroy (UI vs hotkey thread). WS callbacks read only the `session` snapshot taken at start, never `settings`; text style is behind `style_mutex`, caption state behind `text_mutex`. Stop order: remove audio callback → join tick thread → stop websocket
+- Test Connection uses its own `test_websocket` and is ignored while captioning. Never call `ix::WebSocket::stop()` from its own callback (self-join → abort) or from a detached thread (races with destroy); use the non-blocking `close()`
+- Tick thread (250ms): KeepAlive after 4s without sending, one `Finalize` per audio gap over 1s while an utterance is open, and clears the caption itself during a gap (Deepgram derives UtteranceEnd from audio, so a muted source never gets one)
+- `interim_results=true` is always requested because `utterance_end_ms` requires it. "Show Interim Results" is applied on display only
+- HTTP 4xx at connect (except 408/429) disables auto-reconnect: same key and parameters give the same answer. Never show `errorInfo.reason` on screen, it contains the whole request URL
+- A 5s WebSocket ping detects silently dropped connections
 - Button text toggle uses `obs_property_set_description()` in callback (not `get_properties` re-invocation). See `docs/OBS-Plugin-Button-Toggle-Fix.md`
-- x86_64 macOS CI: Intel Homebrew OpenSSL at `/usr/local/opt/openssl@3`
-- `CMakeLists.txt` guards `OPENSSL_ROOT_DIR` with `NOT DEFINED CACHE{}` to prevent preset override
+- Never link Homebrew OpenSSL on macOS: releases up to 0.3.1 did, and stop loading on Macs where `openssl@3` is missing or was upgraded. IXWebSocket's mbedTLS cannot read the macOS trust store, so `configure_tls` passes the keychain root certificates as an in-memory CA
+- Windows `text_gdiplus` uses extents as the exact source size, so `extents_cy=0` renders nothing. The plugin reserves a three-line box
 - Text style properties (font/color/outline/shadow/width/wrap) use `obs_properties_add_font` + platform-specific text source settings (`text_gdiplus` on Windows, `text_ft2_source_v2` on macOS/Linux) — same pattern as Soniox plugin
 
 ## Deepgram API Notes
@@ -52,7 +60,10 @@ git tag x.x.x && git push origin x.x.x
 - Auth: `Authorization: Token <key>` HTTP header
 - Response types: `Metadata`, `Results`, `UtteranceEnd`, `SpeechStarted`, `Error`
 - `is_final` = finalized transcript, `speech_final` = speaker finished utterance
-- Must send KeepAlive every 5s or connection drops after 10s silence
+- Send KeepAlive every 3-5s while no audio flows, or the connection closes after about 12s (NET-0001)
+- `Error` messages carry the text in `description`
+- `speech_final` can arrive with an empty transcript
+- `keyterm` is Nova-3 only
 - Send `{"type":"CloseStream"}` for graceful disconnect
 - No built-in translation (STT only, unlike Soniox)
 
