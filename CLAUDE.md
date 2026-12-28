@@ -17,7 +17,7 @@ Single-file C++ plugin (`src/plugin-main.cpp`) with WebSocket streaming.
 cmake --preset macos
 cmake --build --preset macos
 
-# Install to OBS
+# Install to OBS (testing only, remove afterwards: see Important Conventions)
 cp -R build_macos/RelWithDebInfo/deepgram-caption-obs.plugin \
   ~/Library/Application\ Support/obs-studio/plugins/
 
@@ -68,6 +68,7 @@ cmake --install <build> --config Release --prefix <stage>   # writes <stage>/dee
 - No built-in translation (STT only, unlike Soniox)
 
 ## Important Conventions
+- **Remove the plugin from OBS once all tests are finished.** The owner does not use it in their own OBS (2026-12-27), so an install is for testing only. Delete `~/Library/Application Support/obs-studio/plugins/deepgram-caption-obs.plugin` and confirm it is gone before reporting the work as done
 - Version in `buildspec.json` (single source of truth)
 - Commit messages: imperative mood, explain "why" not "what"
 - GitHub repo: `sapinfo/deepgram-caption-obs`
